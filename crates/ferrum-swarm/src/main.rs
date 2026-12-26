@@ -5,13 +5,19 @@
 //! one task to four Swarms agents concurrently through OpenRouter.
 
 use std::env;
+use std::time::Duration;
 use swarms_rs::llm::provider::openrouter::OpenRouter;
 use swarms_rs::structs::agent::Agent;
 use swarms_rs::structs::concurrent_workflow::ConcurrentWorkflow;
-use swarms_rs::structs::conversation::{Content, Role};
+use swarms_rs::structs::conversation::{Content, Message, Role};
 
 const DEFAULT_MODEL: &str = "openrouter/auto";
 const WORKFLOW_NAME: &str = "FerrumBrowserSwarm";
+/// A round runs every role that has not answered yet. Extra rounds retry the
+/// roles that failed, for example after a free-model rate limit (HTTP 429).
+const MAX_ROUNDS: usize = 3;
+/// Wait before extra round 2 and 3; free-model limits usually reset in a minute.
+const ROUND_DELAYS_MS: [u64; 2] = [6_000, 20_000];
 
 /// One specialist in the swarm. The same definition drives the offline brief
 /// and the live Swarms agent, so the two views cannot drift apart.
@@ -150,18 +156,29 @@ fn strip_timestamp(text: &str) -> &str {
     text.trim()
 }
 
-fn role_rank(role: &Role) -> usize {
-    let name = match role {
+fn role_name(role: &Role) -> &str {
+    match role {
         Role::User(name) | Role::Assistant(name) => name.as_str(),
-    };
+    }
+}
+
+fn role_rank(role: &Role) -> usize {
+    let name = role_name(role);
     ROLES
         .iter()
         .position(|candidate| candidate.name == name)
         .unwrap_or(ROLES.len())
 }
 
+/// True when `history` holds an assistant message from this role.
+fn role_answered(history: &[Message], role: &SwarmRole) -> bool {
+    history
+        .iter()
+        .any(|message| matches!(&message.role, Role::Assistant(name) if name == role.name))
+}
+
 /// Print agent messages in role order and return a compact summary.
-fn format_run_output(model: &str, task: &str, history: &[swarms_rs::structs::conversation::Message]) -> String {
+fn format_run_output(model: &str, task: &str, history: &[Message]) -> String {
     let mut assistant: Vec<(&Role, String)> = history
         .iter()
         .filter(|message| matches!(message.role, Role::Assistant(_)))
@@ -173,10 +190,7 @@ fn format_run_output(model: &str, task: &str, history: &[swarms_rs::structs::con
     output.push_str(&format!("Ferrum swarm | model: {model}\n"));
     output.push_str(&format!("Task: {task}\n\n"));
     for (role, body) in &assistant {
-        let name = match role {
-            Role::User(name) | Role::Assistant(name) => name.as_str(),
-        };
-        output.push_str(&format!("--- {name} ---\n{}\n\n", body.trim()));
+        output.push_str(&format!("--- {} ---\n{}\n\n", role_name(role), body.trim()));
     }
     if assistant.is_empty() {
         output.push_str("(No agent returned a response.)\n\n");
@@ -186,9 +200,7 @@ fn format_run_output(model: &str, task: &str, history: &[swarms_rs::structs::con
     } else {
         assistant
             .iter()
-            .map(|(role, _)| match role {
-                Role::User(name) | Role::Assistant(name) => name.as_str(),
-            })
+            .map(|(role, _)| role_name(role))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -197,6 +209,14 @@ fn format_run_output(model: &str, task: &str, history: &[swarms_rs::structs::con
         assistant.len(),
         ROLES.len()
     ));
+    let missing: Vec<&str> = ROLES
+        .iter()
+        .filter(|role| !role_answered(history, role))
+        .map(|role| role.name)
+        .collect();
+    if !missing.is_empty() {
+        output.push_str(&format!("NO ANSWER: {}\n", missing.join(", ")));
+    }
     output
 }
 
@@ -208,34 +228,78 @@ fn configured_model() -> String {
         .unwrap_or_else(|| DEFAULT_MODEL.to_string())
 }
 
+/// Build one review agent. The task-evaluator tool is disabled: with it on,
+/// a model can spend its only loop on a `task_evaluator` call marked
+/// "Incomplete" and return no review text at all.
+fn build_agent(client: &OpenRouter, role: &SwarmRole) -> Box<dyn Agent> {
+    Box::new(
+        client
+            .agent_builder()
+            .agent_name(role.name)
+            .system_prompt(role.system_prompt)
+            .max_loops(1)
+            .disable_task_complete_tool()
+            .build(),
+    )
+}
+
 async fn run_live(task: String) -> Result<(), String> {
     let model = configured_model();
     // OpenRouter::from_env() panics when the key is missing, so never construct
     // the client until we have verified a non-empty key.
     let client = OpenRouter::from_env_with_model(model.as_str());
-    let agents: Vec<Box<dyn Agent>> = ROLES
-        .iter()
-        .map(|role| {
-            Box::new(
-                client
-                    .agent_builder()
-                    .agent_name(role.name)
-                    .system_prompt(role.system_prompt)
-                    .max_loops(1)
-                    .build(),
-            ) as Box<dyn Agent>
-        })
-        .collect();
-    let workflow = ConcurrentWorkflow::builder()
-        .name(WORKFLOW_NAME)
-        .description("Four specialist reviews of the Ferrum Rust browser, run concurrently.")
-        .agents(agents)
-        .build();
-    let result = workflow
-        .run(task.clone())
-        .await
-        .map_err(|error| format!("swarm workflow failed: {error}"))?;
-    print!("{}", format_run_output(&model, &task, &result.history));
+    let mut answered: Vec<Message> = Vec::new();
+    let mut last_errors: Vec<String> = Vec::new();
+    // The concurrent workflow drops a role that fails, so run it in rounds:
+    // each extra round fans out only to the roles still without an answer.
+    for round in 0..MAX_ROUNDS {
+        let pending: Vec<&SwarmRole> = ROLES
+            .iter()
+            .filter(|role| !role_answered(&answered, role))
+            .collect();
+        if pending.is_empty() {
+            break;
+        }
+        if round > 0 {
+            let delay = ROUND_DELAYS_MS[(round - 1).min(ROUND_DELAYS_MS.len() - 1)];
+            eprintln!(
+                "ferrum-swarm: round {}: retry {} role(s) after {} s",
+                round + 1,
+                pending.len(),
+                delay / 1000
+            );
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        let agents: Vec<Box<dyn Agent>> = pending
+            .iter()
+            .map(|role| build_agent(&client, role))
+            .collect();
+        let workflow = ConcurrentWorkflow::builder()
+            .name(WORKFLOW_NAME)
+            .description("Four specialist reviews of the Ferrum Rust browser, run concurrently.")
+            .agents(agents)
+            .build();
+        match workflow.run(task.clone()).await {
+            Ok(result) => {
+                last_errors.clear();
+                answered.extend(
+                    result
+                        .history
+                        .into_iter()
+                        .filter(|message| matches!(message.role, Role::Assistant(_))),
+                );
+            }
+            Err(error) => {
+                let text = format!("round {}: {error}", round + 1);
+                eprintln!("ferrum-swarm: {text}");
+                last_errors.push(text);
+            }
+        }
+    }
+    print!("{}", format_run_output(&model, &task, &answered));
+    for error in &last_errors {
+        eprintln!("ferrum-swarm: {error}");
+    }
     Ok(())
 }
 
