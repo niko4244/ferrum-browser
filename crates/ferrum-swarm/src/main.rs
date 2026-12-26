@@ -18,6 +18,10 @@ const WORKFLOW_NAME: &str = "FerrumBrowserSwarm";
 const MAX_ROUNDS: usize = 3;
 /// Wait before extra round 2 and 3; free-model limits usually reset in a minute.
 const ROUND_DELAYS_MS: [u64; 2] = [6_000, 20_000];
+/// A round with no reply after this many seconds is cancelled and retried.
+/// The HTTP client has no timeout of its own, so one stalled request could
+/// otherwise hold the whole run open forever.
+const ROUND_TIMEOUT_SECS: u64 = 150;
 
 /// One specialist in the swarm. The same definition drives the offline brief
 /// and the live Swarms agent, so the two views cannot drift apart.
@@ -279,8 +283,13 @@ async fn run_live(task: String) -> Result<(), String> {
             .description("Four specialist reviews of the Ferrum Rust browser, run concurrently.")
             .agents(agents)
             .build();
-        match workflow.run(task.clone()).await {
-            Ok(result) => {
+        match tokio::time::timeout(
+            Duration::from_secs(ROUND_TIMEOUT_SECS),
+            workflow.run(task.clone()),
+        )
+        .await
+        {
+            Ok(Ok(result)) => {
                 last_errors.clear();
                 answered.extend(
                     result
@@ -289,8 +298,17 @@ async fn run_live(task: String) -> Result<(), String> {
                         .filter(|message| matches!(message.role, Role::Assistant(_))),
                 );
             }
-            Err(error) => {
+            Ok(Err(error)) => {
                 let text = format!("round {}: {error}", round + 1);
+                eprintln!("ferrum-swarm: {text}");
+                last_errors.push(text);
+            }
+            Err(_) => {
+                let text = format!(
+                    "round {}: no reply within {} s",
+                    round + 1,
+                    ROUND_TIMEOUT_SECS
+                );
                 eprintln!("ferrum-swarm: {text}");
                 last_errors.push(text);
             }
