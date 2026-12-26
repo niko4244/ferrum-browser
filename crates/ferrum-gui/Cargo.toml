@@ -1,0 +1,16 @@
+[package]
+name = "ferrum-gui"
+description = "Native desktop shell for the Ferrum browser (egui/eframe)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ferrum-gui"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "=0.31.1"
+ferrum-core = { workspace = true }

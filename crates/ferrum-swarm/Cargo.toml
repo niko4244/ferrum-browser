@@ -1,0 +1,19 @@
+[package]
+name = "ferrum-swarm"
+description = "Agent swarm for Ferrum: four specialist agents that review and plan the Rust browser."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ferrum-swarm"
+path = "src/main.rs"
+
+[dependencies]
+swarms-rs = "0.3.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+# swarms-rs pulls hyper-tls/native-tls unconditionally. Enabling OpenSSL's
+# vendored build lets this crate compile on Linux hosts without libssl-dev.
+openssl-sys = { version = "0.9", features = ["vendored"] }

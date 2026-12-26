@@ -1,0 +1,12 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Local screenshots and logs (REA evidence JSON in docs/research is kept)
+/screenshots/
+*.log
+
+# Editor and OS noise
+.DS_Store
+.idea/
+.vscode/
